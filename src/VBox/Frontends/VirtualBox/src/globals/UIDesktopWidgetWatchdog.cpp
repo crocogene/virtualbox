@@ -29,6 +29,7 @@
 #include <QApplication>
 #include <QWidget>
 #include <QScreen>
+#include <QWindow>
 #ifdef VBOX_WS_WIN
 # include <QLibrary>
 #endif
@@ -479,7 +480,15 @@ double UIDesktopWidgetWatchdog::devicePixelRatio(int iHostScreenIndex /* = -1 */
 /* static */
 double UIDesktopWidgetWatchdog::devicePixelRatio(QWidget *pWidget)
 {
-    /* Redirect call to wrapper above: */
+    /* On Wayland QScreen::devicePixelRatio reflects the integer wl_output
+     * scale (ceil of the fractional scale) while the window is composited at
+     * the fractional scale reported through wp_fractional_scale_v1; prefer
+     * the effective per-window ratio: */
+    QWindow *pWindow = pWidget ? pWidget->window()->windowHandle() : nullptr;
+    if (pWindow)
+        return pWindow->devicePixelRatio();
+
+    /* Fallback: redirect call to wrapper above: */
     return devicePixelRatio(screenNumber(pWidget));
 }
 
