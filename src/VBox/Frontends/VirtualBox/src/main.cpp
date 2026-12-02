@@ -428,12 +428,18 @@ extern "C" DECLEXPORT(int) TrustedMain(int argc, char **argv, char ** /*envp*/)
         if (NativeWindowSubsystem::hasXdgDesktopPortal())
             RTEnvSet("QT_QPA_PLATFORMTHEME", "xdgdesktopportal");
 #endif
-        if (VBGHDisplayServerTypeIsXAvailable(enmDisplayServerType))
-            /* Force using Qt platform plugin 'xcb', we have X11 specific code: */
-            RTEnvSet("QT_QPA_PLATFORM", "xcb");
-        else
-            /* Assume pure Wayland (without a X server):*/
-            RTEnvSet("QT_QPA_PLATFORM", "wayland");
+        /* Prefer native Wayland over Xwayland; use xcb only when no Wayland
+         * compositor can be reached. An explicit QT_QPA_PLATFORM from the
+         * user always wins. */
+        if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM"))
+        {
+            if (VBGHDisplayServerTypeIsWaylandAvailable(enmDisplayServerType))
+                RTEnvSet("QT_QPA_PLATFORM", "wayland");
+            else if (VBGHDisplayServerTypeIsXAvailable(enmDisplayServerType))
+                RTEnvSet("QT_QPA_PLATFORM", "xcb");
+            else
+                RTEnvSet("QT_QPA_PLATFORM", "wayland");
+        }
 #endif /* VBOX_WS_NIX */
 
         /* Console help preprocessing: */
