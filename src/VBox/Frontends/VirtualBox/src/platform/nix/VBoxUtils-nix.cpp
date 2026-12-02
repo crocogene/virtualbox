@@ -43,9 +43,13 @@
 
 /* Other VBox includes: */
 #include <iprt/assert.h>
+#include <iprt/critsect.h>
 #include <iprt/env.h>
+#include <iprt/errcore.h>
 #include <iprt/process.h>
+#include <iprt/semaphore.h>
 #include <iprt/string.h>
+#include <iprt/thread.h>
 
 /* Other includes: */
 #undef  BOOL            /* Undefine the VBox/com/defs.h variant */
@@ -793,4 +797,419 @@ uint32_t NativeWindowSubsystem::X11GetAppRootWindow()
     if (pDisplay)
         idWindow = DefaultRootWindow(pDisplay);
     return idWindow;
+}
+
+/*********************************************************************************************************************************
+*   Wayland: Keyboard shortcuts inhibition (zwp_keyboard_shortcuts_inhibit_v1).                                                  *
+*********************************************************************************************************************************/
+
+/* Wayland has no global keyboard grabs: the compositor always sees every key
+ * event first, so the X11-style grabbing cannot prevent compositor-level
+ * shortcuts (layout switching, alt+tab and friends) from firing while the
+ * machine window has the keyboard captured.  The zwp_keyboard_shortcuts_inhibit_v1
+ * protocol exists exactly for this: the focused client asks the compositor to
+ * stop processing its own shortcuts until further notice.
+ *
+ * The implementation below talks to the Wayland connection Qt owns (obtained
+ * through QNativeInterface::QWaylandApplication) and runs its own event queue
+ * and thread on that connection to receive the keyboard enter/leave events
+ * providing the serial the inhibit request requires.  Everything here is
+ * optional: when the library, the protocol or the compositor is missing, the
+ * feature stays disabled and the machine keeps working the usual way. */
+
+#include <string.h>
+#include <unistd.h>
+#include <VBox/log.h>
+#include <wayland-client-core.h>
+
+/** libwayland-client entry points, resolved lazily. */
+typedef struct wl_event_queue *(*PFNWLDISPLAYCREATEQUEUE)(struct wl_display *);
+typedef int                    (*PFNWLDISPLAYDISPATCHQUEUE)(struct wl_display *, struct wl_event_queue *);
+typedef int                    (*PFNWLDISPLAYROUNDTRIPQUEUE)(struct wl_display *, struct wl_event_queue *);
+typedef int                    (*PFNWLDISPLAYGETERROR)(struct wl_display *);
+typedef struct wl_proxy       *(*PFNWLPROXYMARSHALFLAGS)(struct wl_proxy *, uint32_t,
+                                                         const struct wl_interface *, uint32_t, uint32_t, ...);
+typedef int                    (*PFNWLPROXYADDLISTENER)(struct wl_proxy *, void (**)(void), void *);
+typedef void                   (*PFNWLPROXYSETQUEUE)(struct wl_proxy *, struct wl_event_queue *);
+typedef struct wl_proxy       *(*PFNWLPROXYCREATEWRAPPER)(void *);
+typedef void                   (*PFNWLPROXYWRAPPERDESTROY)(struct wl_proxy *);
+
+static PFNWLDISPLAYCREATEQUEUE    g_pfnWlDisplayCreateQueue;
+static PFNWLDISPLAYDISPATCHQUEUE  g_pfnWlDisplayDispatchQueue;
+static PFNWLDISPLAYROUNDTRIPQUEUE g_pfnWlDisplayRoundtripQueue;
+static PFNWLDISPLAYGETERROR       g_pfnWlDisplayGetError;
+static PFNWLPROXYMARSHALFLAGS     g_pfnWlProxyMarshalFlags;
+static PFNWLPROXYADDLISTENER      g_pfnWlProxyAddListener;
+static PFNWLPROXYSETQUEUE         g_pfnWlProxySetQueue;
+static PFNWLPROXYCREATEWRAPPER    g_pfnWlProxyCreateWrapper;
+static PFNWLPROXYWRAPPERDESTROY   g_pfnWlProxyWrapperDestroy;
+static const struct wl_interface *g_pWlRegistryInterface;
+static const struct wl_interface *g_pWlSeatInterface;
+static const struct wl_interface *g_pWlSurfaceInterface;
+static const struct wl_interface *g_pWlKeyboardInterface;
+
+/** A minimal zwp_keyboard_shortcuts_inhibitor_v1 interface description. */
+static const struct wl_interface g_WaylandInhibitorInterface =
+{
+    "zwp_keyboard_shortcuts_inhibitor_v1", 1, 1,
+    (const wl_message []){ { "destroy", "", NULL } },
+    2, (const wl_message []){ { "active", "", NULL }, { "inactive", "", NULL } }
+};
+
+/** Types + methods of the manager interface; filled in during init because
+ *  the types reference the dlopen'ed library and the inhibitor above. */
+static const struct wl_interface *g_apWlInhibitTypes[4];
+static struct wl_message          g_aWlInhibitMethods[2];
+static struct wl_interface        g_WaylandInhibitManagerInterface;
+
+static RTCRITSECT   g_WaylandInhibitCritSect;
+static bool         g_fWlInhibitInitDone;
+static bool         g_fWlInhibitBroken;
+static struct wl_display *g_pWlDisplay;
+static struct wl_event_queue *g_pWlQueue;
+static struct wl_proxy *g_pWlInhibitManager;
+static struct wl_proxy *g_pWlSeat;
+static struct wl_proxy *g_pWlKeyboard;
+static struct wl_proxy *g_pWlInhibitor;
+static RTTHREAD     g_hWlThread = NIL_RTTHREAD;
+static RTSEMEVENT   g_hWlInitEvent = NIL_RTSEMEVENT;
+static bool         g_fWlInhibitRequested;
+
+/* The three values below are owned by the dispatch thread; updates happen
+ * under the critical section. */
+static struct wl_proxy *g_pWlFocusedSurface;
+static uint32_t         g_idWlFocusSerial;
+static bool             g_fWlFocused;
+
+static void rtNixWlRegistryGlobal(void *pvUser, struct wl_registry *pRegistry, uint32_t idName,
+                                  const char *pszInterface, uint32_t uVersion);
+static void rtNixWlRegistryDone(void *pvUser, struct wl_registry *pRegistry, uint32_t idName);
+static void rtNixWlKeyboardKeymap(void *pvUser, struct wl_keyboard *pKeyboard, uint32_t uFormat, int32_t iFd, uint32_t cbMap);
+static void rtNixWlKeyboardEnter(void *pvUser, struct wl_keyboard *pKeyboard, uint32_t idSerial, struct wl_surface *pSurface);
+static void rtNixWlKeyboardLeave(void *pvUser, struct wl_keyboard *pKeyboard, uint32_t idSerial, struct wl_surface *pSurface);
+static void rtNixWlKeyboardKey(void *pvUser, struct wl_keyboard *pKeyboard, uint32_t idSerial, uint32_t uTime, uint32_t uKey, int32_t iState);
+static void rtNixWlKeyboardModifiers(void *pvUser, struct wl_keyboard *pKeyboard, uint32_t idSerial, uint32_t uDepressed,
+                                     uint32_t uLatched, uint32_t uLocked, uint32_t uGroup);
+static void rtNixWlKeyboardRepeat(void *pvUser, struct wl_keyboard *pKeyboard, int32_t iRate, int32_t iDelay);
+static void rtNixWlInhibitorActive(void *pvUser, void *pvInhibitor);
+static void rtNixWlInhibitorInactive(void *pvUser, void *pvInhibitor);
+
+static void *g_apWlRegistryListener[2] =
+{
+    (void *)rtNixWlRegistryGlobal,
+    (void *)rtNixWlRegistryDone
+};
+
+static void *g_apWlKeyboardListener[6] =
+{
+    (void *)rtNixWlKeyboardKeymap,
+    (void *)rtNixWlKeyboardEnter,
+    (void *)rtNixWlKeyboardLeave,
+    (void *)rtNixWlKeyboardKey,
+    (void *)rtNixWlKeyboardModifiers,
+    (void *)rtNixWlKeyboardRepeat
+};
+
+static void *g_apWlInhibitorListener[2] =
+{
+    (void *)rtNixWlInhibitorActive,
+    (void *)rtNixWlInhibitorInactive
+};
+
+static void rtNixWlRegistryGlobal(void *pvUser, struct wl_registry *pRegistry, uint32_t idName,
+                                  const char *pszInterface, uint32_t uVersion)
+{
+    NOREF(pvUser); NOREF(pRegistry);
+    if (!strcmp(pszInterface, "zwp_keyboard_shortcuts_inhibit_manager_v1"))
+    {
+        g_pWlInhibitManager = g_pfnWlProxyMarshalFlags((struct wl_proxy *)pRegistry, 0 /* bind */,
+                                                       &g_WaylandInhibitManagerInterface, 1, 0,
+                                                       idName, pszInterface, (uint32_t)1, NULL);
+        LogRel(("wl-inhibit: manager global bound: %p\n", g_pWlInhibitManager));
+    }
+    else if (!strcmp(pszInterface, "wl_seat"))
+    {
+        g_pWlSeat = g_pfnWlProxyMarshalFlags((struct wl_proxy *)pRegistry, 0 /* bind */, g_pWlSeatInterface,
+                                             RT_MIN(uVersion, 5), 0, idName, pszInterface, RT_MIN(uVersion, 5), NULL);
+        LogRel(("wl-inhibit: seat bound: %p (advertised v%u)\n", g_pWlSeat, uVersion));
+    }
+}
+
+static void rtNixWlRegistryDone(void *pvUser, struct wl_registry *pRegistry, uint32_t idName)
+{
+    NOREF(pvUser); NOREF(pRegistry); NOREF(idName);
+}
+
+static void rtNixWlKeyboardKeymap(void *pvUser, struct wl_keyboard *pKeyboard, uint32_t uFormat, int32_t iFd, uint32_t cbMap)
+{
+    NOREF(pvUser); NOREF(pKeyboard); NOREF(uFormat); NOREF(cbMap);
+    close(iFd);
+}
+
+static void rtNixWlKeyboardEnter(void *pvUser, struct wl_keyboard *pKeyboard, uint32_t idSerial, struct wl_surface *pSurface)
+{
+    NOREF(pvUser); NOREF(pKeyboard);
+    RTCritSectEnter(&g_WaylandInhibitCritSect);
+    g_pWlFocusedSurface = (struct wl_proxy *)pSurface;
+    g_idWlFocusSerial   = idSerial;
+    g_fWlFocused        = true;
+    LogRel(("wl-inhibit: keyboard enter, surface=%p serial=%u requested=%RTbool inhibitor=%p\n",
+            g_pWlFocusedSurface, g_idWlFocusSerial, g_fWlInhibitRequested, g_pWlInhibitor));
+    /* The capture request may have arrived before the keyboard focus: catch up.
+     * Note: the leading NULL below is the placeholder for the new_id argument
+     * (its slot is positional), see the scanner-generated protocol code. */
+    if (   g_fWlInhibitRequested && !g_fWlInhibitBroken && g_pWlInhibitManager
+        && g_pWlInhibitor == NULL && g_idWlFocusSerial != 0)
+    {
+        g_pWlInhibitor = g_pfnWlProxyMarshalFlags(g_pWlInhibitManager, 1 /* inhibit_shortcuts */,
+                                                  &g_WaylandInhibitorInterface, 1, 0,
+                                                  NULL, g_pWlFocusedSurface, g_pWlSeat, g_idWlFocusSerial);
+        if (g_pWlInhibitor)
+        {
+            g_pfnWlProxyAddListener(g_pWlInhibitor, (void (**)(void))g_apWlInhibitorListener, NULL);
+            LogRel(("wl-inhibit: inhibitor created (deferred): %p\n", g_pWlInhibitor));
+        }
+    }
+    RTCritSectLeave(&g_WaylandInhibitCritSect);
+}
+
+static void rtNixWlKeyboardLeave(void *pvUser, struct wl_keyboard *pKeyboard, uint32_t idSerial, struct wl_surface *pSurface)
+{
+    NOREF(pvUser); NOREF(pKeyboard); NOREF(idSerial); NOREF(pSurface);
+    RTCritSectEnter(&g_WaylandInhibitCritSect);
+    g_pWlFocusedSurface = NULL;
+    g_idWlFocusSerial   = 0;
+    g_fWlFocused        = false;
+    RTCritSectLeave(&g_WaylandInhibitCritSect);
+    LogRel(("wl-inhibit: keyboard leave\n"));
+}
+
+static void rtNixWlKeyboardKey(void *pvUser, struct wl_keyboard *pKeyboard, uint32_t idSerial, uint32_t uTime, uint32_t uKey, int32_t iState)
+{
+    NOREF(pvUser); NOREF(pKeyboard); NOREF(idSerial); NOREF(uTime); NOREF(uKey); NOREF(iState);
+}
+
+static void rtNixWlKeyboardModifiers(void *pvUser, struct wl_keyboard *pKeyboard, uint32_t idSerial, uint32_t uDepressed,
+                                     uint32_t uLatched, uint32_t uLocked, uint32_t uGroup)
+{
+    NOREF(pvUser); NOREF(pKeyboard); NOREF(idSerial); NOREF(uDepressed); NOREF(uLatched); NOREF(uLocked); NOREF(uGroup);
+}
+
+static void rtNixWlKeyboardRepeat(void *pvUser, struct wl_keyboard *pKeyboard, int32_t iRate, int32_t iDelay)
+{
+    NOREF(pvUser); NOREF(pKeyboard); NOREF(iRate); NOREF(iDelay);
+}
+
+static void rtNixWlInhibitorActive(void *pvUser, void *pvInhibitor)
+{
+    NOREF(pvUser); NOREF(pvInhibitor);
+    LogRel(("wl-inhibit: inhibitor active\n"));
+}
+
+static void rtNixWlInhibitorInactive(void *pvUser, void *pvInhibitor)
+{
+    NOREF(pvUser); NOREF(pvInhibitor);
+    LogRel(("wl-inhibit: inhibitor inactive\n"));
+}
+
+/** The dispatch thread: collects globals, registers the keyboard listener and
+ *  then pumps our event queue for the rest of the process lifetime. */
+static DECLCALLBACK(int) rtNixWlDispatchThread(RTTHREAD hThreadSelf, void *pvUser)
+{
+    NOREF(hThreadSelf); NOREF(pvUser);
+    LogRel(("wl-inhibit: dispatch thread running\n"));
+    if (   g_pfnWlDisplayRoundtripQueue(g_pWlDisplay, g_pWlQueue) < 0
+        || g_pfnWlDisplayRoundtripQueue(g_pWlDisplay, g_pWlQueue) < 0)
+    {
+        RTCritSectEnter(&g_WaylandInhibitCritSect);
+        g_fWlInhibitBroken = true;
+        RTCritSectLeave(&g_WaylandInhibitCritSect);
+        RTSemEventSignal(g_hWlInitEvent);
+        return VERR_GENERAL_FAILURE;
+    }
+
+    if (g_pWlSeat)
+    {
+        g_pWlKeyboard = g_pfnWlProxyMarshalFlags(g_pWlSeat, 1 /* get_keyboard */, g_pWlKeyboardInterface, 1, 0, NULL);
+        if (g_pWlKeyboard)
+            g_pfnWlProxyAddListener(g_pWlKeyboard, (void (**)(void))g_apWlKeyboardListener, NULL);
+        LogRel(("wl-inhibit: keyboard object registered: %p\n", g_pWlKeyboard));
+    }
+    RTSemEventSignal(g_hWlInitEvent);
+
+    for (;;)
+    {
+        if (g_pfnWlDisplayDispatchQueue(g_pWlDisplay, g_pWlQueue) < 0)
+        {
+            /* The compositor went away or rejected something: give up quietly,
+             * the rest of the application is not affected. */
+            LogRel(("wl-inhibit: dispatch failed, wl_display error %d\n", g_pfnWlDisplayGetError(g_pWlDisplay)));
+            RTCritSectEnter(&g_WaylandInhibitCritSect);
+            g_fWlInhibitBroken = true;
+            RTCritSectLeave(&g_WaylandInhibitCritSect);
+            break;
+        }
+    }
+    return VINF_SUCCESS;
+}
+
+/** Resolves the library and starts the dispatch thread; runs exactly once. */
+static void rtNixWlInhibitMaybeInit()
+{
+    RTCritSectEnter(&g_WaylandInhibitCritSect);
+    if (g_fWlInhibitInitDone)
+    {
+        RTCritSectLeave(&g_WaylandInhibitCritSect);
+        return;
+    }
+    g_fWlInhibitInitDone = true;
+    RTCritSectLeave(&g_WaylandInhibitCritSect);
+
+    LogRel(("wl-inhibit: initializing\n"));
+    do
+    {
+        /* Only on a wayland platform (the X11 path uses xcb grabs instead). */
+        if (   NativeWindowSubsystem::displayServerType() == VBGHDISPLAYSERVERTYPE_X11
+            || qApp == NULL)
+        {
+            LogRel(("wl-inhibit: not a wayland platform, disabling\n"));
+            g_fWlInhibitBroken = true;
+            break;
+        }
+        QNativeInterface::QWaylandApplication *pWlApp = qApp->nativeInterface<QNativeInterface::QWaylandApplication>();
+        if (!pWlApp || (g_pWlDisplay = pWlApp->display()) == NULL)
+        {
+            LogRel(("wl-inhibit: no wayland display from Qt, disabling\n"));
+            g_fWlInhibitBroken = true;
+            break;
+        }
+
+        /* Resolve the library functions and the interface descriptions. */
+        void *pvLib = dlopen("libwayland-client.so.0", RTLD_NOW);
+        if (!pvLib)
+        {
+            LogRel(("wl-inhibit: failed to dlopen libwayland-client.so.0\n"));
+            g_fWlInhibitBroken = true;
+            break;
+        }
+        struct { const char *pszSym; void **ppvFn; } const aSyms[] =
+        {
+            { "wl_display_create_queue",        (void **)&g_pfnWlDisplayCreateQueue },
+            { "wl_display_dispatch_queue",      (void **)&g_pfnWlDisplayDispatchQueue },
+            { "wl_display_roundtrip_queue",     (void **)&g_pfnWlDisplayRoundtripQueue },
+            { "wl_display_get_error",           (void **)&g_pfnWlDisplayGetError },
+            { "wl_proxy_marshal_flags",         (void **)&g_pfnWlProxyMarshalFlags },
+            { "wl_proxy_add_listener",          (void **)&g_pfnWlProxyAddListener },
+            { "wl_proxy_set_queue",             (void **)&g_pfnWlProxySetQueue },
+            { "wl_proxy_create_wrapper",        (void **)&g_pfnWlProxyCreateWrapper },
+            { "wl_proxy_wrapper_destroy",       (void **)&g_pfnWlProxyWrapperDestroy },
+            { "wl_registry_interface",          (void **)&g_pWlRegistryInterface },
+            { "wl_seat_interface",              (void **)&g_pWlSeatInterface },
+            { "wl_surface_interface",           (void **)&g_pWlSurfaceInterface },
+            { "wl_keyboard_interface",          (void **)&g_pWlKeyboardInterface },
+        };
+        for (size_t i = 0; i < RT_ELEMENTS(aSyms); i++)
+            if ((*aSyms[i].ppvFn = dlsym(pvLib, aSyms[i].pszSym)) == NULL)
+            {
+                LogRel(("wl-inhibit: symbol not found: %s\n", aSyms[i].pszSym));
+                g_fWlInhibitBroken = true;
+                break;
+            }
+        if (g_fWlInhibitBroken)
+            break;
+
+        g_apWlInhibitTypes[0] = &g_WaylandInhibitorInterface;
+        g_apWlInhibitTypes[1] = g_pWlSurfaceInterface;
+        g_apWlInhibitTypes[2] = g_pWlSeatInterface;
+        g_apWlInhibitTypes[3] = NULL;
+        g_aWlInhibitMethods[0] = wl_message{ "destroy", "", NULL };
+        g_aWlInhibitMethods[1] = wl_message{ "inhibit_shortcuts", "noou", g_apWlInhibitTypes };
+        g_WaylandInhibitManagerInterface.name         = "zwp_keyboard_shortcuts_inhibit_manager_v1";
+        g_WaylandInhibitManagerInterface.version      = 1;
+        g_WaylandInhibitManagerInterface.method_count = 2;
+        g_WaylandInhibitManagerInterface.methods      = g_aWlInhibitMethods;
+        g_WaylandInhibitManagerInterface.event_count  = 0;
+        g_WaylandInhibitManagerInterface.events       = NULL;
+
+        /* Create our own queue on the connection Qt owns. */
+        g_pWlQueue = g_pfnWlDisplayCreateQueue(g_pWlDisplay);
+        if (!g_pWlQueue)
+        {
+            LogRel(("wl-inhibit: failed to create event queue\n"));
+            g_fWlInhibitBroken = true;
+            break;
+        }
+
+        /* Get the registry through our queue. */
+        struct wl_proxy *pWrapper = g_pfnWlProxyCreateWrapper(g_pWlDisplay);
+        if (!pWrapper)
+        {
+            g_fWlInhibitBroken = true;
+            break;
+        }
+        g_pfnWlProxySetQueue(pWrapper, g_pWlQueue);
+        struct wl_proxy *pRegistry = g_pfnWlProxyMarshalFlags(pWrapper, 1 /* WL_DISPLAY_GET_REGISTRY */,
+                                                              g_pWlRegistryInterface, 1, 0, NULL);
+        g_pfnWlProxyWrapperDestroy(pWrapper);
+        if (!pRegistry)
+        {
+            g_fWlInhibitBroken = true;
+            break;
+        }
+        g_pfnWlProxyAddListener(pRegistry, (void (**)(void))g_apWlRegistryListener, NULL);
+
+        RTSemEventCreate(&g_hWlInitEvent);
+        int vrc = RTThreadCreate(&g_hWlThread, rtNixWlDispatchThread, NULL, 0,
+                                 RTTHREADTYPE_MSG_PUMP, 0, "wl-inhibit");
+        if (RT_FAILURE(vrc))
+        {
+            LogRel(("wl-inhibit: failed to start dispatch thread: %Rrc\n", vrc));
+            g_fWlInhibitBroken = true;
+            break;
+        }
+        /* Wait until the thread collected the globals. */
+        RTSemEventWait(g_hWlInitEvent, 5000);
+        if (!g_pWlInhibitManager)
+            g_fWlInhibitBroken = true;      /* compositor lacks the protocol */
+        LogRel(("wl-inhibit: init done, manager=%p seat=%p broken=%RTbool\n",
+                g_pWlInhibitManager, g_pWlSeat, g_fWlInhibitBroken));
+    } while (0);
+}
+
+void NativeWindowSubsystem::WaylandSetKeyboardShortcutsInhibited(bool fInhibited)
+{
+    if (!g_fWlInhibitInitDone)
+        rtNixWlInhibitMaybeInit();
+
+    RTCritSectEnter(&g_WaylandInhibitCritSect);
+    if (!g_fWlInhibitBroken && g_pWlInhibitManager)
+    {
+        g_fWlInhibitRequested = fInhibited;
+        if (fInhibited)
+        {
+            if (   g_pWlInhibitor == NULL
+                && g_fWlFocused && g_pWlFocusedSurface && g_idWlFocusSerial != 0)
+            {
+                g_pWlInhibitor = g_pfnWlProxyMarshalFlags(g_pWlInhibitManager, 1 /* inhibit_shortcuts */,
+                                                          &g_WaylandInhibitorInterface, 1, 0,
+                                                          NULL, g_pWlFocusedSurface, g_pWlSeat, g_idWlFocusSerial);
+                if (g_pWlInhibitor)
+                {
+                    g_pfnWlProxyAddListener(g_pWlInhibitor, (void (**)(void))g_apWlInhibitorListener, NULL);
+                    LogRel(("wl-inhibit: inhibitor created: %p\n", g_pWlInhibitor));
+                }
+            }
+            else
+                LogRel(("wl-inhibit: capture requested, inhibitor not created yet "
+                        "(focused=%RTbool surface=%p serial=%u)\n",
+                        g_fWlFocused, g_pWlFocusedSurface, g_idWlFocusSerial));
+        }
+        else if (g_pWlInhibitor)
+        {
+            g_pfnWlProxyMarshalFlags(g_pWlInhibitor, 0 /* destroy */, NULL, 1, WL_MARSHAL_FLAG_DESTROY, NULL);
+            g_pWlInhibitor = NULL;
+            LogRel(("wl-inhibit: inhibitor destroyed\n"));
+        }
+    }
+    RTCritSectLeave(&g_WaylandInhibitCritSect);
 }

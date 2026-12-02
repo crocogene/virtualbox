@@ -148,6 +148,11 @@ namespace NativeWindowSubsystem
     SHARED_LIBRARY_STUFF void X11SetWMClass(QWidget *pWidget, const QString &strNameString, const QString &strClassString);
     /** Wayland: Assigns WM_CLASS property for passed @a pWidget. */
     SHARED_LIBRARY_STUFF void WaylandSetWMClass(QWidget *pWidget, const QString &strNameString, const QString &strClassString);
+    /** Wayland: Asks the compositor (via zwp_keyboard_shortcuts_inhibit_v1) to stop
+      *      processing its own keyboard shortcuts while the machine window has the
+      *      keyboard captured.  No-op when not on Wayland or when the compositor
+      *      does not support the protocol. */
+    SHARED_LIBRARY_STUFF void WaylandSetKeyboardShortcutsInhibited(bool fInhibited);
 
     /** X11: Tell the WM we are well behaved wrt Xwayland keyboard-grabs. This will
       *      make the WM turn our grab into a Wayland shortcut inhibition request,
