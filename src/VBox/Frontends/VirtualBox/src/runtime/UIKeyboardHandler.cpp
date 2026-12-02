@@ -575,6 +575,13 @@ bool UIKeyboardHandler::finaliseCaptureKeyboard()
             }
             free(pGrabReply);
         }
+
+        /* On Wayland, exclusive grabbing is not possible: the compositor sees
+         * all key events first and its own shortcuts (layout switching, alt+tab,
+         * etc.) would fire even while the machine window has the keyboard
+         * captured.  Ask it to stop processing its shortcuts instead. */
+        if (NativeWindowSubsystem::displayServerType() != VBGHDISPLAYSERVERTYPE_X11)
+            NativeWindowSubsystem::WaylandSetKeyboardShortcutsInhibited(true);
 #else
 
         /* On other platforms we are just praying Qt method to work: */
@@ -643,6 +650,10 @@ void UIKeyboardHandler::releaseKeyboard()
                                       m_hButtonGrabWindow, XCB_MOD_MASK_ANY);
             m_hButtonGrabWindow = 0;
         }
+
+        /* Release the compositor shortcut inhibition taken together with the keyboard. */
+        if (NativeWindowSubsystem::displayServerType() != VBGHDISPLAYSERVERTYPE_X11)
+            NativeWindowSubsystem::WaylandSetKeyboardShortcutsInhibited(false);
 #else
 
         /* On other platforms we are just praying Qt method to work: */
@@ -1239,6 +1250,10 @@ UIKeyboardHandler::UIKeyboardHandler(UIMachineLogic *pMachineLogic)
     : QObject(pMachineLogic)
     , m_pMachineLogic(pMachineLogic)
     , m_iKeyboardCaptureViewIndex(-1)
+#if defined(VBOX_WS_NIX)
+    , m_fWlHostComboPressed(false)
+    , m_bWlHostComboAlone(false)
+#endif
     , m_fKeyboardCaptured(false)
     , m_fHostComboPressed(false)
     , m_bIsHostComboAlone(false)
@@ -2277,5 +2292,122 @@ void UIKeyboardHandler::handleKeyEvent(quint32 uEvDevCode, bool fRelease)
     //     else
     //         uimachine()->putScancode((nativeScanCode - 8) | 0x80);
     }
+}
+
+/** Evdev codes of the keys usable as host-key combination members, translated
+ *  to the X11 keysyms the host-key combination is stored as. */
+static const struct { quint32 uEvDevCode; int iKeySym; } s_aWlHostKeyMap[] =
+{
+    { 29,  0xFFE3 }, /* Control_L */
+    { 97,  0xFFE4 }, /* Control_R */
+    { 42,  0xFFE1 }, /* Shift_L   */
+    { 54,  0xFFE2 }, /* Shift_R   */
+    { 56,  0xFFE9 }, /* Alt_L     */
+    { 100, 0xFFEA }, /* Alt_R     */
+    { 125, 0xFFEB }, /* Super_L   */
+    { 126, 0xFFEC }, /* Super_R   */
+    { 58,  0xFFE5 }, /* Caps_Lock */
+};
+
+bool UIKeyboardHandler::wlHostKeyEvent(quint32 uEvDevCode, bool fRelease, int iQtKey, ulong uScreenId)
+{
+    /* This logic complements the pure-Wayland key path (handleKeyEvent/putUsageCode),
+     * which forwards every key unconditionally and has no host-key support. */
+    if (NativeWindowSubsystem::displayServerType() != VBGHDISPLAYSERVERTYPE_PURE_WAYLAND)
+        return false;
+
+    /* Translate the evdev code into the X11 keysym the host-key combination is stored as: */
+    int iKeySym = 0;
+    for (size_t i = 0; i < RT_ELEMENTS(s_aWlHostKeyMap); ++i)
+        if (s_aWlHostKeyMap[i].uEvDevCode == uEvDevCode)
+        {
+            iKeySym = s_aWlHostKeyMap[i].iKeySym;
+            break;
+        }
+
+    const QList<int> comboKeys = UIHostCombo::toKeyCodeList(gEDataManager->hostKeyCombination());
+    const bool fIsComboKey = iKeySym != 0 && comboKeys.contains(iKeySym);
+
+    /* Track the host-combo keys currently held: */
+    if (fIsComboKey)
+    {
+        if (!fRelease)
+            m_wlPressedHostKeys.insert(iKeySym, iQtKey);
+        else
+            m_wlPressedHostKeys.remove(iKeySym);
+    }
+    bool fFullCombo = !comboKeys.isEmpty() && m_wlPressedHostKeys.size() == comboKeys.size();
+    if (fFullCombo)
+        for (int iKey : comboKeys)
+            if (!m_wlPressedHostKeys.contains(iKey))
+            {
+                fFullCombo = false;
+                break;
+            }
+
+    /* The host-combo just went down: swallow the key press and arm the alone-detection. */
+    if (!fRelease && fIsComboKey && fFullCombo && !m_fWlHostComboPressed)
+    {
+        m_fWlHostComboPressed = true;
+        m_bWlHostComboAlone   = true;
+        return true;
+    }
+
+    /* A host-combo key went up and broke the combo: */
+    if (fRelease && fIsComboKey && m_fWlHostComboPressed && !fFullCombo)
+    {
+        if (m_bWlHostComboAlone)
+        {
+            /* Host-combo pressed & released alone: toggle keyboard capture
+             * (or show the capture-confirmation dialog).  The shared handler
+             * is gated on the common host-combo state, which is only driven
+             * by the native X11 path (that path does not run on pure
+             * Wayland); arm it here, otherwise the call below is a no-op
+             * and capture never toggles. */
+            m_fHostComboPressed     = true;
+            m_bIsHostComboAlone     = true;
+            m_bIsHostComboProcessed = false;
+            keyEventHandleHostComboRelease(uScreenId);
+        }
+        m_fWlHostComboPressed = false;
+        m_bWlHostComboAlone   = false;
+        return true;
+    }
+
+    /* While the host-combo is held, guest keys are suppressed and tried as
+     * Host+<key> shortcuts instead. */
+    if (m_fWlHostComboPressed)
+    {
+        if (!fRelease && m_bWlHostComboAlone)
+        {
+            m_bWlHostComboAlone = false;
+            /* Host+F1..F12 sends Ctrl+Alt+Fx to the guest (as on the X11 path): */
+            if (iQtKey >= Qt::Key_F1 && iQtKey <= Qt::Key_F12)
+            {
+                QVector<LONG> combo(6);
+                combo[0] = 0x1d; /* Ctrl down */
+                combo[1] = 0x38; /* Alt  down */
+                combo[4] = 0xb8; /* Alt  up   */
+                combo[5] = 0x9d; /* Ctrl up   */
+                if (iQtKey <= Qt::Key_F10)
+                {
+                    combo[2] = 0x3b + (iQtKey - Qt::Key_F1); /* F1-F10 down */
+                    combo[3] = 0xbb + (iQtKey - Qt::Key_F1); /* F1-F10 up   */
+                }
+                else
+                {
+                    combo[2] = 0x57 + (iQtKey - Qt::Key_F11); /* F11-F12 down */
+                    combo[3] = 0xd7 + (iQtKey - Qt::Key_F11); /* F11-F12 up   */
+                }
+                uimachine()->putScancodes(combo);
+            }
+            else
+                actionPool()->processHotKey(QKeySequence(iQtKey));
+        }
+        return true;
+    }
+
+    /* Regular key: let the caller forward it to the guest. */
+    return false;
 }
 #endif

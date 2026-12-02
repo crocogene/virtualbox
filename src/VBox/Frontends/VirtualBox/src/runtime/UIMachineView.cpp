@@ -2045,6 +2045,14 @@ void UIMachineView::focusOutEvent(QFocusEvent *pEvent)
 #ifdef VBOX_WS_NIX
 void UIMachineView::keyPressEvent(QKeyEvent *pEvent)
 {
+    /* Apply the host-key combination logic first: if it consumes the event,
+     * the key must not be forwarded to the guest. */
+    if (machineLogic()->keyboardHandler()->wlHostKeyEvent(pEvent->nativeScanCode() - 8, false /* is release */,
+                                                          pEvent->key(), screenId()))
+    {
+        pEvent->accept();
+        return;
+    }
     /* It looks like that QKeyEvent::nativeScanCode returns evdev codes with an offset of 8: */
     quint32 uEvDevCode = pEvent->nativeScanCode() - 8;
     machineLogic()->keyboardHandler()->handleKeyEvent(uEvDevCode, false /* is release*/);
@@ -2053,6 +2061,14 @@ void UIMachineView::keyPressEvent(QKeyEvent *pEvent)
 
 void UIMachineView::keyReleaseEvent(QKeyEvent *pEvent)
 {
+    /* Apply the host-key combination logic first: if it consumes the event,
+     * the key must not be forwarded to the guest. */
+    if (machineLogic()->keyboardHandler()->wlHostKeyEvent(pEvent->nativeScanCode() - 8, true /* is release */,
+                                                          pEvent->key(), screenId()))
+    {
+        pEvent->accept();
+        return;
+    }
     /* It looks like that QKeyEvent::nativeScanCode returns evdev codes with an offset of 8: */
     quint32 uEvDevCode = pEvent->nativeScanCode() - 8;
     machineLogic()->keyboardHandler()->handleKeyEvent(uEvDevCode, true /* is release*/);

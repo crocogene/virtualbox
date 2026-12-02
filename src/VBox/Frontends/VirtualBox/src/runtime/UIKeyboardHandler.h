@@ -121,6 +121,10 @@ public:
 
 #ifdef VBOX_WS_NIX
     void handleKeyEvent(quint32 uEvDevCode, bool fRelease);
+    /** Applies the host-key combination logic to a key event received through
+      * the Qt key path (pure Wayland).  Returns @c true when the event has been
+      * consumed by the host and must NOT be forwarded to the guest. */
+    bool wlHostKeyEvent(quint32 uEvDevCode, bool fRelease, int iQtKey, ulong uScreenId);
 #endif
 
 protected slots:
@@ -202,6 +206,14 @@ protected:
     uint8_t m_pressedKeysCopy[128];
 
     QMap<int, uint8_t> m_pressedHostComboKeys;
+#ifdef VBOX_WS_NIX
+    /** Wayland key path: the host-combo keys currently considered pressed (keysyms). */
+    QMap<int, int> m_wlPressedHostKeys;
+    /** Wayland key path: whether the full host-combo is currently held. */
+    bool m_fWlHostComboPressed : 1;
+    /** Wayland key path: whether nothing but the host-combo was pressed since it went down. */
+    bool m_bWlHostComboAlone : 1;
+#endif
 
     bool m_fKeyboardCaptured : 1;
     bool m_fHostComboPressed : 1;
