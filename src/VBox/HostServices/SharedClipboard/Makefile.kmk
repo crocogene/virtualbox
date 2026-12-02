@@ -36,6 +36,7 @@ include $(PATH_SUB_CURRENT)/testcase/Makefile.kmk
 #
 DLLS += VBoxSharedClipboard
 VBoxSharedClipboard_TEMPLATE  = VBoxR3Dll
+VBoxSharedClipboard_SDKS      = VBoxZlib
 VBoxSharedClipboard_DEFS      = \
 	VBOX_WITH_HGCM \
 	$(if $(VBOX_WITH_SHARED_CLIPBOARD_TRANSFERS),VBOX_WITH_SHARED_CLIPBOARD_TRANSFERS,)
@@ -77,6 +78,20 @@ if1of ($(KBUILD_TARGET), linux solaris freebsd) ## @todo X11
   VBoxSharedClipboard_SOURCES += \
   	$(PATH_ROOT)/src/VBox/GuestHost/SharedClipboard/clipboard-x11.cpp \
   	VBoxSharedClipboardSvc-x11.cpp
+   VBoxSharedClipboard_SOURCES.linux += \
+  	$(PATH_ROOT)/src/VBox/GuestHost/SharedClipboard/VbghWaylandClipboard.cpp \
+  	$(PATH_ROOT)/src/VBox/Additions/x11/wlInclude/wayland-protocol.c \
+  	$(PATH_ROOT)/src/VBox/Additions/x11/wlInclude/gtk-shell.c \
+  	$(PATH_ROOT)/src/VBox/Additions/x11/wlInclude/xdg-shell.c \
+  	$(PATH_ROOT)/src/VBox/Additions/x11/wlInclude/xdg-activation-v1.c \
+  	$(PATH_ROOT)/src/VBox/GuestHost/common/VbghWayland.cpp \
+  	$(PATH_ROOT)/src/VBox/GuestHost/common/VbghWaylandPopup.cpp \
+  	$(PATH_ROOT)/src/VBox/GuestHost/common/mime-type-converter.cpp \
+  	$(PATH_ROOT)/src/VBox/Additions/x11/wlInclude/ext-data-control-v1.c \
+  	$(PATH_ROOT)/src/VBox/Additions/x11/wlInclude/wlr-data-control-unstable-v1.c
+   VBoxSharedClipboard_INCS.linux += \
+  	$(PATH_ROOT)/src/VBox/Additions/x11/wlInclude
+   VBoxSharedClipboard_LIBS.linux += wayland-client
  else
   VBoxSharedClipboard_SOURCES += \
   	VBoxSharedClipboardSvc-x11-stubs.cpp

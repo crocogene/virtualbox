@@ -34,12 +34,14 @@
 #include <iprt/critsect.h>
 #include <iprt/env.h>
 #include <iprt/mem.h>
+#include <iprt/pipe.h>
 #include <iprt/semaphore.h>
 #include <iprt/string.h>
 #include <iprt/asm.h>
 
 #include <VBox/GuestHost/SharedClipboard.h>
 #include <VBox/GuestHost/SharedClipboard-x11.h>
+#include <VBox/GuestHost/SharedClipboard-Wayland.h>
 #include <VBox/HostServices/VBoxClipboardSvc.h>
 #include <iprt/errcore.h>
 
@@ -72,6 +74,20 @@ struct SHCLCONTEXT
     RTCRITSECT           CritSect;
     /** X11 context data. */
     SHCLX11CTX           X11;
+    /** Wayland context, used when running on a native Wayland connection. */
+    SHCLWAYLANDCTX        Wayland;
+    /** Set when the Wayland backend is in use instead of X11. */
+    bool                  fWayland;
+    /** Handle of the Wayland dispatch thread. */
+    RTTHREAD              hWlThread;
+    /** Wakeup pipe (read end) for the Wayland dispatch thread. */
+    RTPIPE                hPipeWakeupR;
+    /** Wakeup pipe (write end) for the Wayland dispatch thread. */
+    RTPIPE                hPipeWakeupW;
+    /** Set to shut the Wayland dispatch thread down. */
+    bool volatile         fWlThreadShutdown;
+    /** The backend instance, for the glue callbacks. */
+    PSHCLBACKEND          pBackend;
     /** Pointer to the VBox host client data structure. */
     PSHCLCLIENT          pClient;
     /** We set this when we start shutting down as a hint not to post any new
@@ -95,6 +111,119 @@ static DECLCALLBACK(void) shClSvcX11TransferOnUnregisteredCallback(PSHCLTRANSFER
 static DECLCALLBACK(int) shClSvcX11TransferIfaceHGRootListRead(PSHCLTXPROVIDERCTX pCtx);
 #endif
 
+
+/*********************************************************************************************************************************
+*   Wayland backend glue (native Wayland connections; niri, sway, KDE, ...).                                                     *
+*********************************************************************************************************************************/
+
+/** Reports clipboard formats announced by the compositor to the guest. */
+static DECLCALLBACK(void) rtNixShClWlReportOurFormats(struct SHCLWAYLANDCTX *pWlCtx, SHCLFORMATS fFormats)
+{
+    PSHCLCONTEXT const pCtx = RT_FROM_MEMBER(pWlCtx, SHCLCONTEXT, Wayland);
+    if (!pCtx->fShuttingDown && pCtx->pBackend->Callbacks.pfnReportFormats)
+        pCtx->pBackend->Callbacks.pfnReportFormats(pCtx, fFormats, NULL);
+}
+
+/** Serves clipboard data requested by a Wayland client by reading it from the guest. */
+static DECLCALLBACK(int) rtNixShClWlQueryRemoteData(struct SHCLWAYLANDCTX *pWlCtx, SHCLFORMAT uFmt,
+                                                    void **ppvData, uint32_t *pcbData)
+{
+    PSHCLCONTEXT const pCtx = RT_FROM_MEMBER(pWlCtx, SHCLCONTEXT, Wayland);
+    void    *pvData = NULL;
+    uint32_t cbData = 0;
+    int rc = VERR_WRONG_ORDER;
+    if (!pCtx->fShuttingDown && pCtx->pBackend->Callbacks.pfnOnRequestDataFromSource)
+        rc = pCtx->pBackend->Callbacks.pfnOnRequestDataFromSource(pCtx, uFmt, &pvData, &cbData, NULL);
+    if (RT_SUCCESS(rc))
+    {
+        *ppvData = pvData;
+        *pcbData = cbData;
+    }
+    else if (pvData)
+        RTMemFree(pvData);
+    return rc;
+}
+
+static DECLCALLBACK(void) rtNixShClWlQueryRemoteDataFree(struct SHCLWAYLANDCTX *pWlCtx, void *pvData, size_t cbData)
+{
+    NOREF(pWlCtx); NOREF(cbData);
+    RTMemFree(pvData);
+}
+
+static DECLCALLBACK(void) rtNixShClWlDataSourceCancelled(struct SHCLWAYLANDCTX *pWlCtx)
+{
+    NOREF(pWlCtx);
+    LogRel(("Shared Clipboard: Wayland data source cancelled by the compositor\n"));
+}
+
+static DECLCALLBACK(void) rtNixShClWlDataOfferComplete(struct SHCLWAYLANDCTX *pWlCtx, SHCLWLOFFERCOMPLETE enmReason)
+{
+    NOREF(pWlCtx); NOREF(enmReason);
+}
+
+/** Wakeup pipe handler: serves pending revisions by creating data offerings. */
+static DECLCALLBACK(int) rtNixShClWlWakeupPipe(RTPIPE hPipe, bool volatile *pfReturn, void *pvUser)
+{
+    PSHCLCONTEXT pCtx = (PSHCLCONTEXT)pvUser;
+    do
+    {
+        uint64_t idRevision = 0;
+        int rc = RTPipeReadBlocking(hPipe, &idRevision, sizeof(idRevision), NULL);
+        if (*pfReturn)
+            return rc;
+        if (RT_FAILURE(rc))
+            return rc;
+
+        RTCritSectEnter(&pCtx->Wayland.CritSect);
+        uint64_t const idCurRevision = pCtx->Wayland.uRevision;
+        RTCritSectLeave(&pCtx->Wayland.CritSect);
+
+        if (idRevision == idCurRevision && SHCLWLCTX_REV_IS_OTHER(idRevision))
+        {
+            RTERRINFOSTATIC ErrInfo;
+            rc = VbghWaylandClipboardMakeDataOffering(&pCtx->Wayland, "VirtualBoxVM-clipboard-host-offer",
+                                                      "org.virtualbox.VirtualBoxVM.clipboard.host.offer",
+                                                      RTErrInfoInitStatic(&ErrInfo));
+            if (RT_FAILURE(rc))
+                LogRel(("Shared Clipboard: VbghWaylandClipboardMakeDataOffering failed: %Rrc%#RTeim\n", rc, ErrInfo.Core));
+        }
+    } while (!*pfReturn && RT_SUCCESS(RTPipeSelectOne(hPipe, 0)));
+    return VINF_SUCCESS;
+}
+
+static DECLCALLBACK(int) rtNixShClWlDispatchThread(RTTHREAD hThreadSelf, void *pvUser)
+{
+    PSHCLCONTEXT pCtx = (PSHCLCONTEXT)pvUser;
+    RTThreadUserSignal(hThreadSelf);
+    LogRel(("Shared Clipboard: Wayland clipboard thread running\n"));
+    VbghWaylandRunloopForDisplay(pCtx->Wayland.GhCore.pDisplay, pCtx->hPipeWakeupR,
+                                 rtNixShClWlWakeupPipe, pCtx, NIL_RTPIPE, RT_MS_5SEC,
+                                 &pCtx->fWlThreadShutdown);
+    LogRel(("Shared Clipboard: Wayland clipboard thread terminated\n"));
+    return VINF_SUCCESS;
+}
+
+/** Announces guest clipboard formats to the compositor (Wayland side). */
+static void rtNixShClWlAnnounceGuestFormats(PSHCLCONTEXT pCtx, SHCLFORMATS fFormats)
+{
+    RTCritSectEnter(&pCtx->Wayland.CritSect);
+    pCtx->Wayland.fOtherFormats = fFormats;
+    ShClCacheInvalidate(&pCtx->Wayland.OtherCache);
+    uint64_t const idRevision = (pCtx->Wayland.uRevision + 2) & ~(uint64_t)1;  /* even: the VM side owns it */
+    pCtx->Wayland.uRevision = idRevision;
+    RTCritSectLeave(&pCtx->Wayland.CritSect);
+
+    /* The basic wl_data_device protocol needs an invisible popup surface to own
+     * the selection, which this glue does not implement; ext/wlr-data-control
+     * (niri, sway, KDE, ...) works without any surface. */
+    if (pCtx->Wayland.enmProtocol == SHCLWAYLANDPROTO_WL)
+    {
+        LogRel(("Shared Clipboard: Wayland host clipboard sharing needs ext-data-control-v1 or wlr-data-control support\n"));
+        return;
+    }
+    size_t cbWritten = 0;
+    RTPipeWriteBlocking(pCtx->hPipeWakeupW, &idRevision, sizeof(idRevision), &cbWritten);
+}
 
 /*********************************************************************************************************************************
 *   Backend implementation                                                                                                       *
@@ -146,6 +275,59 @@ void ShClBackendSetCallbacks(PSHCLBACKEND pBackend, PSHCLCALLBACKS pCallbacks)
 int ShClBackendConnect(PSHCLBACKEND pBackend, PSHCLCLIENT pClient, bool fHeadless)
 {
     int rc;
+
+    /*
+     * When this process runs on a native Wayland connection, use the Wayland
+     * backend instead (X11 is not available there).  Falls back to X11
+     * (Xwayland) if Wayland initialization fails.
+     */
+    if (RTEnvExist("WAYLAND_DISPLAY") || RTEnvExist("WAYLAND_SOCKET"))
+    {
+        PSHCLCONTEXT pCtx = (PSHCLCONTEXT)RTMemAllocZ(sizeof(SHCLCONTEXT));
+        if (pCtx)
+        {
+            rc = RTCritSectInit(&pCtx->CritSect);
+            if (RT_SUCCESS(rc))
+            {
+                pCtx->fWayland      = true;
+                pCtx->pBackend      = pBackend;
+                pCtx->pClient       = pClient;
+                pClient->State.pCtx = pCtx;
+
+                RT_ZERO(pCtx->Wayland);
+                pCtx->Wayland.pfnReportOurFormats    = rtNixShClWlReportOurFormats;
+                pCtx->Wayland.pfnQueryRemoteData     = rtNixShClWlQueryRemoteData;
+                pCtx->Wayland.pfnQueryRemoteDataFree = rtNixShClWlQueryRemoteDataFree;
+                pCtx->Wayland.pfnDataSourceCancelled = rtNixShClWlDataSourceCancelled;
+                pCtx->Wayland.pfnDataOfferComplete   = rtNixShClWlDataOfferComplete;
+
+                RTERRINFOSTATIC ErrInfo;
+                rc = VbghWaylandClipboardInit(&pCtx->Wayland, RTErrInfoInitStatic(&ErrInfo));
+                if (RT_SUCCESS(rc))
+                    rc = VbghWaylandClipboardSetupListening(&pCtx->Wayland, RTErrInfoInitStatic(&ErrInfo));
+                if (RT_SUCCESS(rc))
+                    rc = RTPipeCreate(&pCtx->hPipeWakeupR, &pCtx->hPipeWakeupW, 0);
+                if (RT_SUCCESS(rc))
+                    rc = RTThreadCreate(&pCtx->hWlThread, rtNixShClWlDispatchThread, pCtx, 0,
+                                        RTTHREADTYPE_MSG_PUMP, RTTHREADFLAGS_WAITABLE, "shcl-wl");
+                if (RT_SUCCESS(rc))
+                {
+                    LogRel(("Shared Clipboard: using the Wayland clipboard backend (%s)\n", pCtx->Wayland.pszProtocol));
+                    return VINF_SUCCESS;
+                }
+                LogRel(("Shared Clipboard: Wayland backend initialization failed (%Rrc%#RTeim), falling back to X11\n",
+                        rc, ErrInfo.Core));
+                VbghWaylandClipboardTerm(&pCtx->Wayland);
+                RTCritSectDelete(&pCtx->CritSect);
+                RTMemFree(pCtx);
+            }
+            else
+                rc = VERR_NO_MEMORY;
+            /* Fall through to the X11 backend below. */
+        }
+        else
+            rc = VERR_NO_MEMORY;
+    }
 
     /* Check if maximum allowed connections count has reached. */
     if (ASMAtomicIncU32(&g_cShClConnections) > VBOX_SHARED_CLIPBOARD_X11_CONNECTIONS_MAX)
@@ -236,6 +418,21 @@ int ShClBackendDisconnect(PSHCLBACKEND pBackend, PSHCLCLIENT pClient)
     LogFlowFuncEnter();
 
     PSHCLCONTEXT pCtx = pClient->State.pCtx;
+    if (pCtx && pCtx->fWayland)
+    {
+        pCtx->fShuttingDown     = true;
+        pCtx->fWlThreadShutdown = true;
+        size_t cbWritten = 0;
+        RTPipeWriteBlocking(pCtx->hPipeWakeupW, "", 1, &cbWritten);
+        RTThreadWait(pCtx->hWlThread, 30 * RT_MS_1SEC, NULL);
+        RTPipeClose(pCtx->hPipeWakeupW);
+        RTPipeClose(pCtx->hPipeWakeupR);
+        VbghWaylandClipboardTerm(&pCtx->Wayland);
+        RTCritSectDelete(&pCtx->CritSect);
+        RTMemFree(pCtx);
+        ASMAtomicDecU32(&g_cShClConnections);
+        return VINF_SUCCESS;
+    }
     AssertPtr(pCtx);
 
     /* Drop the reference to the client, in case it is still there.  This
@@ -267,6 +464,13 @@ int ShClBackendReportFormats(PSHCLBACKEND pBackend, PSHCLCLIENT pClient, SHCLFOR
 {
     RT_NOREF(pBackend);
 
+    PSHCLCONTEXT pCtx = pClient->State.pCtx;
+    if (pCtx && pCtx->fWayland)
+    {
+        rtNixShClWlAnnounceGuestFormats(pCtx, fFormats);
+        return VINF_SUCCESS;
+    }
+
     int rc = ShClX11ReportFormatsToX11Async(&pClient->State.pCtx->X11, fFormats);
 
     LogFlowFuncLeaveRC(rc);
@@ -294,6 +498,37 @@ int ShClBackendReadData(PSHCLBACKEND pBackend, PSHCLCLIENT pClient, PSHCLCLIENTC
 
     LogFlowFunc(("pClient=%p, uFormat=%#x, pv=%p, cb=%RU32, pcbActual=%p\n",
                  pClient, uFormat, pvData, cbData, pcbActual));
+
+    PSHCLCONTEXT pCtx = pClient->State.pCtx;
+    if (pCtx && pCtx->fWayland)
+    {
+        /* Serve from the compositor clipboard data cached when the compositor
+         * announced the clipboard change. */
+        RTCritSectEnter(&pCtx->Wayland.CritSect);
+        PSHCLCACHEENTRY pEntry = ShClCacheGet(&pCtx->Wayland.OurCache, uFormat);
+        if (!pEntry)
+        {
+            RTCritSectLeave(&pCtx->Wayland.CritSect);
+            int rc2 = RTSemEventMultiWait(pCtx->Wayland.hOurCacheFilledEvent, SHCL_TIMEOUT_DEFAULT_MS);
+            NOREF(rc2);
+            RTCritSectEnter(&pCtx->Wayland.CritSect);
+            pEntry = ShClCacheGet(&pCtx->Wayland.OurCache, uFormat);
+        }
+        if (!pEntry)
+        {
+            RTCritSectLeave(&pCtx->Wayland.CritSect);
+            LogRel(("Shared Clipboard: no data for format %#x on the Wayland clipboard\n", uFormat));
+            *pcbActual = 0;
+            return VINF_SUCCESS;
+        }
+        uint32_t const cbCopy = RT_MIN(pEntry->cbData, cbData);
+        memcpy(pvData, pEntry->pvData, cbCopy);
+        /* Report the full data size, not the amount copied: on the probe read (VINF_BUFFER_OVERFLOW)
+         * the guest uses this value as the required buffer size for the retry. */
+        *pcbActual = pEntry->cbData;
+        RTCritSectLeave(&pCtx->Wayland.CritSect);
+        return VINF_SUCCESS;
+    }
 
     uint32_t cbRead;
     int rc = ShClX11ReadDataFromX11(&pClient->State.pCtx->X11, &pClient->EventSrc,
