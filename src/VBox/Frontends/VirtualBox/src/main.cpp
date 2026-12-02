@@ -515,6 +515,12 @@ extern "C" DECLEXPORT(int) TrustedMain(int argc, char **argv, char ** /*envp*/)
         /* Create application: */
         QApplication a(argc, argv);
 
+#ifdef VBOX_WS_NIX
+        /* Point Qt at our desktop entry: qtwayland uses this as the Wayland
+         * app-id and it gives docks/taskbars a stable match for X11 too. */
+        QApplication::setDesktopFileName(QLatin1String("virtualbox"));
+#endif
+
 #ifdef VBOX_WS_MAC
         /* Disable menu icons on MacOS X host: */
         ::darwinDisableIconsInMenus();

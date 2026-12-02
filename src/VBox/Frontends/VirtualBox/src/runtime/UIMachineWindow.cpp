@@ -147,7 +147,10 @@ void UIMachineWindow::prepare()
 
 #ifdef VBOX_WS_NIX
     /* Prepare default class/name values: */
-    const QString strWindowClass = QString("VirtualBox Machine");
+    /* The class must match the desktop entry base name so Wayland
+     * shells/docks (which use it as the app-id of Xwayland windows)
+     * can match this window to the application. */
+    const QString strWindowClass = QString("VirtualBox");
     QString strWindowName = strWindowClass;
     /* Check if we want Window Manager to distinguish Virtual Machine windows: */
     if (gEDataManager->distinguishMachineWindowGroups(uiCommon().managedVMUuid()))
