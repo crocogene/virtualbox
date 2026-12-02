@@ -39,6 +39,9 @@
 #ifdef VBOX_WS_MAC
 # include "VBoxUtils-darwin.h"
 #endif
+#ifdef VBOX_WS_NIX
+# include "VBoxUtils-nix.h"
+#endif
 
 
 UISlidingToolBar::UISlidingToolBar(QWidget *pParentWidget, QWidget *pIndentWidget, QWidget *pChildWidget, Position enmPosition)
@@ -225,9 +228,22 @@ void UISlidingToolBar::prepareGeometry()
     raise();
 #endif
 
-    /* Activate window after it was shown: */
-    connect(this, &UISlidingToolBar::sigShown,
-            this, &UISlidingToolBar::sltActivateWindow, Qt::QueuedConnection);
+    /* Activate window after it was shown.  On a native Wayland session this
+     * turns into an xdg-activation request, which compositors may honor long
+     * after the user has switched to another window (the input serial of our
+     * connection stays "fresh" while the pointer merely rests on one of our
+     * surfaces): the tool window pops up and yanks the focus -- and the
+     * workspace view -- away from the application the user is working with.
+     * Wayland compositors do not need this workaround (transient tool
+     * windows never take toplevel activation on their own), so only keep
+     * it for X11. */
+#ifdef VBOX_WS_NIX
+    if (NativeWindowSubsystem::displayServerType() != VBGHDISPLAYSERVERTYPE_PURE_WAYLAND)
+#endif
+    {
+        connect(this, &UISlidingToolBar::sigShown,
+                this, &UISlidingToolBar::sltActivateWindow, Qt::QueuedConnection);
+    }
     /* Update window geometry after parent geometry changed: */
     /* Leave this in the old connection syntax for now: */
     connect(parent(), SIGNAL(sigGeometryChange(const QRect&)),

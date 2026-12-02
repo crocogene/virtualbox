@@ -789,6 +789,23 @@ void UIMiniToolBar::sltCheckWindowActivationSanity()
         && QGuiApplication::focusWindow() == m_pParent->windowHandle())
         return;
 
+#ifdef VBOX_WS_NIX
+    /* On a native Wayland session, revoking the "stolen" activation from
+     * here is a compositor-granted focus steal: the xdg-activation request
+     * is honored while our input serial is still fresh, and it stays fresh
+     * as long as the pointer merely rests on one of our surfaces.  The
+     * check defers while a popup is open and fires afterwards, so
+     * dismissing the popup by switching to another application would make
+     * the machine window take the focus right after the switch, with no
+     * visible reason.  Only report the stolen activation while the
+     * keyboard focus is still within our own windows (the user just
+     * interacted with the toolbar); if another application owns the focus,
+     * the activation is not ours to take back. */
+    if (   NativeWindowSubsystem::displayServerType() == VBGHDISPLAYSERVERTYPE_PURE_WAYLAND
+        && QApplication::activeWindow() == 0)
+        return;
+#endif
+
     /* We can't touch window activation if have modal or popup
      * window opened, otherwise internal Qt state get flawed: */
     if (   QApplication::activeModalWidget()
