@@ -136,7 +136,8 @@ public:
 
     /** Returns device-pixel-ratio of the host-screen with @a iHostScreenIndex. */
     static double devicePixelRatio(int iHostScreenIndex = -1);
-    /** Returns device-pixel-ratio of the host-screen which contains @a pWidget. */
+    /** Returns device-pixel-ratio of the host-screen which contains @a pWidget,
+      *  preferring the effective ratio of the widget's top-level window. */
     static double devicePixelRatio(QWidget *pWidget);
 
     /** Search position for @a rectangle to make sure it is fully

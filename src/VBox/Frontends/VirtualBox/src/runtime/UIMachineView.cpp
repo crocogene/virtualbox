@@ -300,7 +300,15 @@ void UIMachineView::applyMachineViewScaleFactor()
     double dScaleFactor = gEDataManager->scaleFactor(uiCommon().managedVMUuid(), (int)m_uScreenId);
 
     /* Take the device-pixel-ratio into account: */
-    frameBuffer()->setDevicePixelRatio(UIDesktopWidgetWatchdog::devicePixelRatio(machineWindow()));
+    /* On Wayland a machine-window that is not created yet cannot report its
+     * device-pixel-ratio: QScreen only exposes the integer wl_output scale
+     * (ceil of the fractional scale) while the window itself is composited at
+     * the fractional scale reported through wp_fractional_scale_v1.  Update
+     * the ratio only once the window handle is available; the host screen
+     * does not change on a fullscreen/seamless switch, so keeping the
+     * previously applied ratio for the persistent frame-buffer is correct: */
+    if (machineWindow()->window()->windowHandle())
+        frameBuffer()->setDevicePixelRatio(UIDesktopWidgetWatchdog::devicePixelRatio(machineWindow()));
     const double dDevicePixelRatio = frameBuffer()->devicePixelRatio();
     const bool fUseUnscaledHiDPIOutput = dScaleFactor != dDevicePixelRatio;
     dScaleFactor = fUseUnscaledHiDPIOutput ? dScaleFactor : 1.0;
@@ -1910,6 +1918,21 @@ bool UIMachineView::eventFilter(QObject *pWatched, QEvent *pEvent)
                     }
                     QTimer::singleShot(0, this, SLOT(setFocus()));
                 }
+                break;
+            }
+            case QEvent::DevicePixelRatioChange:
+            {
+                /* The effective ratio of a freshly created machine-window starts
+                 * at the integer preferred-buffer-scale and is corrected to the
+                 * fractional scale (wp_fractional_scale_v1 preferred_scale)
+                 * asynchronously.  Reapply the scale-factor and guest-screen size
+                 * on the change; only while the machine is powered up, setting
+                 * display parameters before that fails with E_ACCESSDENIED: */
+                if (   (!uimachine()->isRunning() && !uimachine()->isPaused())
+                    || !frameBuffer())
+                    break;
+                applyMachineViewScaleFactor();
+                sltPerformGuestResize();
                 break;
             }
             case QEvent::Move:
