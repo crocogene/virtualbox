@@ -94,6 +94,8 @@ bool NativeWindowSubsystem::X11IsCompositingManagerRunning()
     /* For each screen it manage, compositing manager MUST acquire ownership
      * of a selection named _NET_WM_CM_Sn, where n is the screen number. */
     Display *pDisplay = NativeWindowSubsystem::X11GetDisplay();
+    if (!pDisplay)
+        return false;
     Atom atom_property_name = XInternAtom(pDisplay, "_NET_WM_CM_S0", True);
     return XGetSelectionOwner(pDisplay, atom_property_name);
 }
@@ -137,6 +139,8 @@ X11WMType NativeWindowSubsystem::X11WindowManagerType()
     unsigned long ulDummy;
     unsigned char *pcData = 0;
     X11WMType wmType = X11WMType_Unknown;
+    if (!pDisplay)
+        return wmType;
     atom_property_name = XInternAtom(pDisplay, "_NET_SUPPORTING_WM_CHECK", True);
     if (XGetWindowProperty(pDisplay, NativeWindowSubsystem::X11GetAppRootWindow(), atom_property_name,
                            0, 512, False, XA_WINDOW, &atom_returned_type,
@@ -196,6 +200,8 @@ bool NativeWindowSubsystem::X11CheckExtension(const char *pExtensionName)
     int major_opcode;
     int first_event;
     int first_error;
+    if (!pDisplay)
+        return false;
     return XQueryExtension(pDisplay, pExtensionName, &major_opcode, &first_event, &first_error);
 }
 
@@ -457,6 +463,8 @@ bool NativeWindowSubsystem::X11ActivateWindow(WId wId, bool fSwitchDesktop)
 {
     bool fResult = true;
     Display *pDisplay = NativeWindowSubsystem::X11GetDisplay();
+    if (!pDisplay)
+        return false;
 
     if (fSwitchDesktop)
     {
@@ -513,6 +521,8 @@ bool NativeWindowSubsystem::X11SupportsFullScreenMonitorsProtocol()
 
     /* Using a global to get at the display does not feel right, but that is how it is done elsewhere in the code. */
     Display *pDisplay = NativeWindowSubsystem::X11GetDisplay();
+    if (!pDisplay)
+        return false;
     Atom atomSupported            = XInternAtom(pDisplay, "_NET_SUPPORTED",
                                                 True /* only_if_exists */);
     Atom atomWMFullScreenMonitors = XInternAtom(pDisplay,
@@ -564,7 +574,10 @@ bool NativeWindowSubsystem::X11SupportsFullScreenMonitorsProtocol()
 
 bool NativeWindowSubsystem::X11SetFullScreenMonitor(QWidget *pWidget, ulong uScreenId)
 {
-    return XXSendClientMessage(NativeWindowSubsystem::X11GetDisplay(),
+    Display *pDisplay = NativeWindowSubsystem::X11GetDisplay();
+    if (!pDisplay)
+        return false;
+    return XXSendClientMessage(pDisplay,
                                pWidget->window()->winId(),
                                "_NET_WM_FULLSCREEN_MONITORS",
                                uScreenId, uScreenId, uScreenId, uScreenId,
@@ -575,6 +588,8 @@ QVector<Atom> flagsNetWmState(QWidget *pWidget)
 {
     /* Get display: */
     Display *pDisplay = NativeWindowSubsystem::X11GetDisplay();
+    if (!pDisplay)
+        return QVector<Atom>();
 
     /* Prepare atoms: */
     QVector<Atom> resultNetWmState;
@@ -656,6 +671,8 @@ void NativeWindowSubsystem::X11SetSkipTaskBarFlag(QWidget *pWidget)
 
     /* Prepare atoms: */
     QVector<Atom> resultNetWmState = flagsNetWmState(pWidget);
+    if (!pDisplay)
+        return;
     Atom net_wm_state = XInternAtom(pDisplay, "_NET_WM_STATE", True /* only if exists */);
     Atom net_wm_state_skip_taskbar = XInternAtom(pDisplay, "_NET_WM_STATE_SKIP_TASKBAR", True /* only if exists */);
 
@@ -677,6 +694,8 @@ void NativeWindowSubsystem::X11SetSkipPagerFlag(QWidget *pWidget)
 
     /* Prepare atoms: */
     QVector<Atom> resultNetWmState = flagsNetWmState(pWidget);
+    if (!pDisplay)
+        return;
     Atom net_wm_state = XInternAtom(pDisplay, "_NET_WM_STATE", True /* only if exists */);
     Atom net_wm_state_skip_pager = XInternAtom(pDisplay, "_NET_WM_STATE_SKIP_PAGER", True /* only if exists */);
 
@@ -720,7 +739,10 @@ void NativeWindowSubsystem::X11SetWMClass(QWidget *pWidget, const QString &strNa
     windowClass.res_name = nameByteArray.data();
     windowClass.res_class = classByteArray.data();
     /* Set WM_CLASS of the window to passed name and class strings: */
-    XSetClassHint(NativeWindowSubsystem::X11GetDisplay(), pWidget->window()->winId(), &windowClass);
+    Display *pDisplay = NativeWindowSubsystem::X11GetDisplay();
+    if (!pDisplay)
+        return;
+    XSetClassHint(pDisplay, pWidget->window()->winId(), &windowClass);
 }
 
 void NativeWindowSubsystem::WaylandSetWMClass(QWidget *pWidget, const QString &strNameString, const QString &strClassString)
